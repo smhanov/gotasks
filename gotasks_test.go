@@ -2,6 +2,7 @@ package gotasks_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -216,6 +217,181 @@ func TestEnqueueDelayedTask(t *testing.T) {
 	shutdownCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	mgr.Stop(shutdownCtx)
+}
+
+func TestDeleteCompletedTask(t *testing.T) {
+	clock := newTestClock(time.Now())
+	db := setupTestDB(t)
+	store, err := sqlxstore.New(db, sqlxstore.DialectSQLite, sqlxstore.Options{})
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+
+	mgr, err := gotasks.New(store, gotasks.Options{
+		Workers:      1,
+		PollInterval: 50 * time.Millisecond,
+		Clock:        clock,
+	})
+	if err != nil {
+		t.Fatalf("failed to create manager: %v", err)
+	}
+
+	gotasks.MustRegister(mgr, "test.delete", func(ctx context.Context, p EmailPayload) error {
+		return nil
+	}, gotasks.HandlerOptions{})
+
+	ctx := context.Background()
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("start failed: %v", err)
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		_ = mgr.Stop(shutdownCtx)
+	}()
+
+	id, err := gotasks.EnqueueNow(ctx, mgr, "test.delete", EmailPayload{To: "delete@example.com"})
+	if err != nil {
+		t.Fatalf("enqueue failed: %v", err)
+	}
+
+	deadline := time.After(2 * time.Second)
+	for {
+		var status string
+		err := db.GetContext(ctx, &status, "SELECT status FROM gotasks WHERE id = ?", string(id))
+		if err == nil && status == string(gotasks.StatusCompleted) {
+			break
+		}
+
+		select {
+		case <-deadline:
+			t.Fatalf("task did not complete, last error: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	if err := gotasks.Delete(ctx, mgr, id); err != nil {
+		t.Fatalf("delete failed: %v", err)
+	}
+
+	var count int
+	if err := db.GetContext(ctx, &count, "SELECT COUNT(*) FROM gotasks WHERE id = ?", string(id)); err != nil {
+		t.Fatalf("count failed: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected task row to be deleted, got count=%d", count)
+	}
+
+	if err := gotasks.Delete(ctx, mgr, id); !errors.Is(err, gotasks.ErrTaskNotFound) {
+		t.Fatalf("expected ErrTaskNotFound after delete, got %v", err)
+	}
+}
+
+func TestDeleteNonTerminalTaskFails(t *testing.T) {
+	clock := newTestClock(time.Now())
+	db := setupTestDB(t)
+	store, err := sqlxstore.New(db, sqlxstore.DialectSQLite, sqlxstore.Options{})
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+
+	createdAt := clock.Now()
+	task, err := store.Insert(context.Background(), gotasks.NewTaskRecord{
+		ID:        gotasks.TaskID("task_non_terminal"),
+		Type:      "test.pending",
+		Payload:   json.RawMessage(`{"ok":true}`),
+		Status:    gotasks.StatusQueued,
+		CreatedAt: createdAt,
+	})
+	if err != nil {
+		t.Fatalf("insert failed: %v", err)
+	}
+
+	mgr, err := gotasks.New(store, gotasks.Options{Clock: clock})
+	if err != nil {
+		t.Fatalf("failed to create manager: %v", err)
+	}
+
+	err = gotasks.Delete(context.Background(), mgr, task.ID)
+	if !errors.Is(err, gotasks.ErrTaskNotTerminal) {
+		t.Fatalf("expected ErrTaskNotTerminal, got %v", err)
+	}
+
+	var status string
+	if err := db.GetContext(context.Background(), &status, "SELECT status FROM gotasks WHERE id = ?", string(task.ID)); err != nil {
+		t.Fatalf("query failed: %v", err)
+	}
+	if status != string(gotasks.StatusQueued) {
+		t.Fatalf("expected queued task to remain, got %s", status)
+	}
+}
+
+func TestDeleteTerminalTaskWithinTransaction(t *testing.T) {
+	clock := newTestClock(time.Now())
+	db := setupTestDB(t)
+	store, err := sqlxstore.New(db, sqlxstore.DialectSQLite, sqlxstore.Options{})
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+
+	createdAt := clock.Now()
+	task, err := store.Insert(context.Background(), gotasks.NewTaskRecord{
+		ID:        gotasks.TaskID("task_tx_delete"),
+		Type:      "test.tx",
+		Payload:   json.RawMessage(`{"ok":true}`),
+		Status:    gotasks.StatusQueued,
+		CreatedAt: createdAt,
+	})
+	if err != nil {
+		t.Fatalf("insert failed: %v", err)
+	}
+	if err := store.MarkCompleted(context.Background(), task.ID, task.Version, createdAt.Add(time.Second)); err != nil {
+		t.Fatalf("mark completed failed: %v", err)
+	}
+
+	tx, err := db.BeginTxx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin tx failed: %v", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(context.Background(), `CREATE TABLE IF NOT EXISTS app_cleanup (task_id TEXT PRIMARY KEY)`); err != nil {
+		t.Fatalf("create app_cleanup failed: %v", err)
+	}
+	if _, err := tx.ExecContext(context.Background(), `INSERT INTO app_cleanup (task_id) VALUES (?)`, string(task.ID)); err != nil {
+		t.Fatalf("insert app_cleanup failed: %v", err)
+	}
+
+	if err := store.DeleteTerminalTx(context.Background(), tx, task.ID); err != nil {
+		t.Fatalf("DeleteTerminalTx failed: %v", err)
+	}
+	if _, err := tx.ExecContext(context.Background(), `DELETE FROM app_cleanup WHERE task_id = ?`, string(task.ID)); err != nil {
+		t.Fatalf("delete app_cleanup failed: %v", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit failed: %v", err)
+	}
+
+	var taskCount int
+	if err := db.GetContext(context.Background(), &taskCount, `SELECT COUNT(*) FROM gotasks WHERE id = ?`, string(task.ID)); err != nil {
+		t.Fatalf("count task failed: %v", err)
+	}
+	if taskCount != 0 {
+		t.Fatalf("expected task row to be deleted, got %d", taskCount)
+	}
+
+	var cleanupCount int
+	if err := db.GetContext(context.Background(), &cleanupCount, `SELECT COUNT(*) FROM app_cleanup WHERE task_id = ?`, string(task.ID)); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			cleanupCount = 0
+		} else {
+			t.Fatalf("count cleanup failed: %v", err)
+		}
+	}
+	if cleanupCount != 0 {
+		t.Fatalf("expected cleanup row to be deleted, got %d", cleanupCount)
+	}
 }
 
 func TestEnqueueUnknownType(t *testing.T) {

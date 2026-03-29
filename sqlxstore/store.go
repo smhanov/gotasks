@@ -477,6 +477,78 @@ func (s *Store) RequestCancel(ctx context.Context, id gotasks.TaskID, now time.T
 	return task, nil
 }
 
+// DeleteTerminal permanently removes a terminal task row.
+func (s *Store) DeleteTerminal(ctx context.Context, id gotasks.TaskID) error {
+	return s.deleteTerminal(ctx, s.db, id)
+}
+
+// DeleteTerminalTx permanently removes a terminal task row using an existing transaction.
+func (s *Store) DeleteTerminalTx(ctx context.Context, tx *sqlx.Tx, id gotasks.TaskID) error {
+	if tx == nil {
+		return fmt.Errorf("nil transaction")
+	}
+	return s.deleteTerminal(ctx, tx, id)
+}
+
+func (s *Store) deleteTerminal(ctx context.Context, exec sqlx.ExtContext, id gotasks.TaskID) error {
+	tx, ok := exec.(*sqlx.Tx)
+	if !ok {
+		var err error
+		tx, err = s.db.BeginTxx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("failed to begin transaction: %w", err)
+		}
+		defer tx.Rollback()
+	}
+
+	selectQuery := fmt.Sprintf(
+		"SELECT id, status, version FROM %s WHERE id = ?",
+		s.table,
+	)
+
+	var row struct {
+		ID      string `db:"id"`
+		Status  string `db:"status"`
+		Version int64  `db:"version"`
+	}
+	if err := tx.GetContext(ctx, &row, s.rebind(selectQuery), string(id)); err != nil {
+		if err == sql.ErrNoRows {
+			return gotasks.ErrTaskNotFound
+		}
+		return fmt.Errorf("failed to fetch task: %w", err)
+	}
+
+	if !gotasks.Status(row.Status).IsTerminal() {
+		return gotasks.ErrTaskNotTerminal
+	}
+
+	deleteQuery := fmt.Sprintf(
+		"DELETE FROM %s WHERE id = ? AND version = ?",
+		s.table,
+	)
+	result, err := tx.ExecContext(ctx, s.rebind(deleteQuery), string(id), row.Version)
+	if err != nil {
+		return fmt.Errorf("failed to delete task: %w", err)
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to check rows affected: %w", err)
+	}
+	if affected == 0 {
+		return gotasks.ErrStoreConflict
+	}
+
+	if ok {
+		return nil
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit delete: %w", err)
+	}
+	return nil
+}
+
 // RescheduleRecurring resets a completed recurring task for its next run.
 func (s *Store) RescheduleRecurring(ctx context.Context, id gotasks.TaskID, version int64, nextRunAt time.Time, now time.Time) error {
 	now = now.UTC()

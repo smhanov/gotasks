@@ -45,6 +45,10 @@ type Store interface {
 	// Returns the updated task record.
 	RequestCancel(ctx context.Context, id TaskID, now time.Time, reason string) (Task, error)
 
+	// DeleteTerminal permanently removes a task record once it has reached a
+	// terminal state.
+	DeleteTerminal(ctx context.Context, id TaskID) error
+
 	// RescheduleRecurring resets a completed recurring task for its next run.
 	// It sets status to "scheduled", updates run_at, resets attempts and error fields.
 	RescheduleRecurring(ctx context.Context, id TaskID, version int64, nextRunAt time.Time, now time.Time) error

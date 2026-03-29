@@ -25,6 +25,7 @@ Most Go apps need background work: sending emails, generating reports, syncing d
 | Recurring (cron + interval) | ✅ | DIY | Varies |
 | Per-type concurrency limits | ✅ | DIY | Varies |
 | Cooperative cancellation | ✅ | ✅ | ❌ |
+| Terminal task deletion | ✅ | DIY | Varies |
 | Zero dependencies beyond DB | ✅ | ✅ | ❌ |
 
 ---
@@ -191,13 +192,14 @@ Implement the `gotasks.Store` interface to use any backend (Redis, DynamoDB, etc
 ```go
 type Store interface {
     ReconcileStartup(ctx context.Context, now time.Time) error
-    Insert(ctx context.Context, rec NewTaskRecord) error
+    Insert(ctx context.Context, rec NewTaskRecord) (Task, error)
     ClaimNextRunnable(ctx context.Context, req ClaimRequest) (*Task, error)
     MarkCompleted(ctx context.Context, id TaskID, version int64, now time.Time) error
     MarkCancelled(ctx context.Context, id TaskID, version int64, now time.Time, reason string) error
     MarkError(ctx context.Context, id TaskID, version int64, now time.Time, taskErr TaskError) error
     Reschedule(ctx context.Context, id TaskID, version int64, nextRunAt time.Time, now time.Time, taskErr *TaskError) error
-    RequestCancel(ctx context.Context, id TaskID, reason string) error
+    RequestCancel(ctx context.Context, id TaskID, now time.Time, reason string) (Task, error)
+    DeleteTerminal(ctx context.Context, id TaskID) error
     RescheduleRecurring(ctx context.Context, id TaskID, version int64, nextRunAt time.Time, now time.Time) error
 }
 ```
@@ -258,6 +260,20 @@ gotasks.HandlerOptions{
 ## Cancellation
 
 Cancel a task by ID. If it's queued or scheduled, it's marked cancelled immediately. If it's running, the handler's context is cancelled — your handler should respect `ctx.Done()`.
+
+## Deletion
+
+Delete a task by ID once it has already reached a terminal state (`completed`, `error`, or `cancelled`). This permanently removes the persisted task row.
+
+```go
+if err := gotasks.Delete(ctx, mgr, taskID); err != nil {
+    if errors.Is(err, gotasks.ErrTaskNotTerminal) {
+        // wait until the task finishes or cancel it first
+    }
+}
+```
+
+If you need to combine task deletion with your own application tables in one SQL transaction, `sqlxstore.Store` also provides `DeleteTerminalTx()`.
 
 ```go
 err := gotasks.Cancel(ctx, mgr, taskID, "user requested cancellation")

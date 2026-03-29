@@ -24,6 +24,9 @@ var (
 	// ErrTaskAlreadyTerminal is returned when attempting to modify a task in a terminal state.
 	ErrTaskAlreadyTerminal = errors.New("gotasks: task already terminal")
 
+	// ErrTaskNotTerminal is returned when an operation requires a terminal task state.
+	ErrTaskNotTerminal = errors.New("gotasks: task not terminal")
+
 	// ErrStoreConflict is returned when an optimistic concurrency conflict is detected.
 	ErrStoreConflict = errors.New("gotasks: store conflict")
 
